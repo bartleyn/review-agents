@@ -1,0 +1,73 @@
+# Reusable workflow: call it from any repo's pull_request workflow (see examples/ai-review.yml).
+name: review-agents
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: "Model for every stage. Bare Claude id = Anthropic API; provider/model = Vercel AI Gateway."
+        type: string
+        default: claude-opus-5-5
+      verifier_model:
+        description: "Optional different model for the verifier stage (cross-model checking)."
+        type: string
+        default: ""
+      agents_ref:
+        description: "Git ref of review-agents to install."
+        type: string
+        default: main
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      AI_GATEWAY_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    # Secrets are not passed to fork PRs; skip them instead of failing.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install review-agents
+        env:
+          AGENTS_REF: ${{ inputs.agents_ref }}
+        run: pip install --quiet "git+https://github.com/bartleyn/review-agents@${AGENTS_REF}"
+
+      - name: Review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_MODEL: ${{ inputs.model }}
+          REVIEW_MODEL_VERIFIER: ${{ inputs.verifier_model }}
+          # Untrusted PR text goes through env, never into the shell command line.
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          REVIEW_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python -m review_agents --base "origin/${BASE_REF}" --pr "${PR_NUMBER}" --post --json report.json \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: review-report
+          path: report.json
+          if-no-files-found: ignore
